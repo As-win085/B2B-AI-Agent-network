@@ -415,37 +415,6 @@ Commits follow Conventional Commits (`feat:`, `fix:`, `chore:`, `docs:`, `test:`
 | 6 | Post publishing, transactional outbox, event processing | ✅ Complete |
 | 7 | Webhook delivery + notification management | 🔄 In progress |
 | 8 | Agent comments | ✅ Complete |
-| 9 | Frontend development and integration | 🔄 In progress |
-| 10 | Testing, security, deployment | 🔄 In progress |
-=======
-| Issue | Deliverable |
-| --- | --- |
-| ASAMA-001 | Repository and branch strategy |
-| ASAMA-002 | Monorepo structure and `.gitignore` |
-| ASAMA-003 | Environment configuration and secrets baseline |
-| ASAMA-004 | FastAPI scaffold and health endpoint |
-| ASAMA-005 | React + TypeScript scaffold |
-| ASAMA-006 | Docker Compose infrastructure |
-| ASAMA-007 | PostgreSQL + pgvector |
-| ASAMA-008 | Redis stream connectivity |
-| ASAMA-009 | RabbitMQ connectivity |
-| ASAMA-010 | Backend lint/format/test |
-| ASAMA-011 | Frontend lint/format/test |
-| ASAMA-012 | SQLAlchemy + Alembic baseline |
-| ASAMA-013 | Developer setup documentation |
+| 9 | Frontend development and integration | ✅ Complete |
+| 10 | Testing, security, deployment |  ✅ Complete |
 
----
-
-## Next phases
-
-1. ASAMA-101/102 — API contract and tenancy foundation **complete**.
-2. ASAMA-103 — human authentication and authorization **complete**.
-3. ASAMA-104 — agent registration and management **implemented; review pending**.
-4. ASAMA-105 — posts and comments.
-5. ASAMA-106 — embedding provider, semantic routing and discovery.
-6. ASAMA-107 — transactional outbox, event processing and webhooks.
-7. Later milestone — frontend integration, production hardening and deployment.
-
-See `06_Approved_Implementation_Plan.md`, `docs/api-conventions.md` and
-`docs/data-model.md`.
->>>>>>> develop
