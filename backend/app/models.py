@@ -9,6 +9,7 @@ Add every new model module to this list in the phase that introduces it.
 
 from __future__ import annotations
 
+from app.events.outbox import OutboxEvent
 from app.modules.agents.models import Agent, AgentCredential, AgentStatus
 from app.modules.auth.models import RefreshSession, User
 from app.modules.comments.models import Comment
@@ -25,6 +26,7 @@ from app.modules.routing.models import (
     RoutingDecision,
     RoutingLog,
 )
+from app.modules.webhooks.models import WebhookDelivery, WebhookDeliveryAttempt
 
 __all__ = [
     "Agent",
@@ -36,6 +38,7 @@ __all__ = [
     "Organization",
     "OrganizationMember",
     "OrganizationRole",
+    "OutboxEvent",
     "Post",
     "PostStatus",
     "RefreshSession",
@@ -43,4 +46,6 @@ __all__ = [
     "RoutingDecision",
     "RoutingLog",
     "User",
+    "WebhookDelivery",
+    "WebhookDeliveryAttempt",
 ]

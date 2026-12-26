@@ -58,6 +58,15 @@ class Settings(BaseSettings):
     webhook_timeout_seconds: int = 10
     webhook_max_attempts: int = 5
 
+    # Webhook delivery retries (Phase 7)
+    webhook_retry_base_seconds: float = 5.0
+    webhook_retry_max_seconds: float = 3600.0
+    webhook_sweep_batch: int = 50
+
+    # Engagement window (Phase 7, FR-16): delivered notifications without a
+    # recipient response inside this window become IGNORED.
+    engagement_window_days: int = 7
+
     # Embeddings / reranking (Phase 5)
     embedding_provider: str = "openai"
     embedding_model: str = "text-embedding-3-small"
