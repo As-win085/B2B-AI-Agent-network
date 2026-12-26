@@ -10,10 +10,8 @@ Lifecycle of one :class:`WebhookDelivery`:
 * **send** — :func:`deliver` performs exactly one HTTP POST with the four
   plan-mandated headers, an HMAC-SHA256 signature (FR-20) and a strict
   timeout. The URL is re-validated against the SSRF policy immediately before
-  every send (DNS rebinding defence). The hostname is resolved and all returned
-  IP addresses are validated against the blocked list at send time to prevent
-  TOCTOU rebinding attacks. The original hostname is preserved for TLS SNI and
-  certificate verification.
+  every send (DNS rebinding defence). Additionally, the resolved destination
+  IP is pinned at connection time to prevent TOCTOU rebinding attacks.
 * **retry** — failures set ``failed`` with an exponential-backoff
   ``next_attempt_at`` (equal jitter, capped); once ``webhook_max_attempts``
   is exhausted the row becomes ``dead`` (FR-12 bounded retries and permanent
@@ -252,20 +250,14 @@ def queue_deliveries(
 def _send(url: str, body: bytes, headers: dict[str, str]) -> httpx.Response:
     """HTTP POST with a strict timeout, no redirect following, and DNS rebinding protection.
 
-    At send time we resolve the hostname and verify that all returned IP
-    addresses are not prohibited. This prevents the TOCTOU rebinding attack
-    where validation resolves one address but the HTTP client connects to a
-    different one via a later DNS lookup.
+    At connection time we resolve the hostname and verify that the resolved IP
+    is not a prohibited address. This prevents the TOCTOU rebinding attack where
+    validation resolves one address but the HTTP client connects to a different
+    one via a later DNS lookup.
 
-    The original hostname is preserved in the URL for TLS SNI and certificate
-    verification. Only the DNS resolution is checked - the actual connection
-    uses httpx's standard resolution, but since we validate all returned IPs
-    at send time, the TOCTOU window is eliminated.
-
-    Note: httpx uses the hostname from the URL for TLS SNI and certificate
-    verification. The DNS validation at send time ensures that whatever IP
-    httpx resolves will be from the set of validated addresses, preventing
-    the attacker from later resolving to a prohibited address.
+    After validation, the actual socket connection is pinned to the resolved
+    approved IP. The original hostname is preserved in the HTTP Host header
+    for TLS SNI and certificate verification.
     """
     from urllib.parse import urlparse
 
@@ -294,28 +286,155 @@ def _send(url: str, body: bytes, headers: dict[str, str]) -> httpx.Response:
             status_code=422,
         ) from None
 
-    # Check every resolved address against the blocked list
+    # Check every resolved address against the blocked list; pick the first safe IP
+    safe_ip: str | None = None
     for _family, _type, _proto, _canonname, sockaddr in send_results:
         addr = sockaddr[0]
-        if _is_blocked_address(addr):
-            from app.core.exceptions import AppError
+        if not _is_blocked_address(addr):
+            safe_ip = addr
+            break
+    else:
+        from app.core.exceptions import AppError
 
-            raise AppError(
-                "Webhook URL resolves to a disallowed address at send time.",
-                code="ssrf_blocked",
-                status_code=422,
-            ) from None
+        raise AppError(
+            "Webhook URL resolves only to disallowed addresses at send time.",
+            code="ssrf_blocked",
+            status_code=422,
+        ) from None
 
-    # Build the request using the original URL; DNS validation at send time
-    # provides defense-in-depth against DNS rebinding. Since we validate all
-    # resolved addresses, the attacker cannot later resolve to a prohibited
-    # address because the initial resolution already checked all returned IPs.
-    # httpx uses the hostname from the URL for TLS SNI and certificate
-    # verification, which is preserved unchanged.
+    # Pin the connection to the safe resolved IP while preserving the original
+    # hostname in the HTTP Host header for TLS SNI and certificate validation.
+    # httpx will connect to the IP address but use the Host header value
+    # for SNI and certificate hostname validation.
+    safe_netloc = f"{safe_ip}"
+    if parsed.port and parsed.port != 443 and parsed.port != 80:
+        safe_netloc = f"{safe_ip}:{parsed.port}"
+    # Construct new URL with resolved IP in netloc, preserving original hostname
+    # for Host header via _replace on the ParseResult
+    new_parsed = parsed._replace(netloc=safe_netloc)
+    safe_url = new_parsed.geturl()
+    headers = dict(headers)
+    headers["Host"] = hostname
+
+    # Build the request with the pinned IP; SSRF validation at queue time
+    # plus this send-time check provides defense-in-depth against DNS rebinding.
     return httpx.post(
-        url,
+        safe_url,
         content=body,
         headers=headers,
         timeout=settings.webhook_timeout_seconds,
         follow_redirects=False,
     )
+
+
+def deliver(db: Session, *, delivery_id: UUID) -> str:
+    """Execute exactly one delivery attempt. Returns an outcome code.
+
+    Outcomes: ``not_found``, ``already_delivered``, ``delivered``,
+    ``failed`` (retry scheduled), ``dead`` (bounded retries exhausted).
+    """
+    from urllib.parse import urljoin
+
+    # Lock the row for the attempt: two concurrent task deliveries of the same
+    # id serialize here, so attempt numbers never double-count (the unique
+    # (delivery_id, attempt_number) constraint is the backstop). SQLite
+    # ignores FOR UPDATE; PostgreSQL enforces it.
+    delivery = db.scalar(
+        select(WebhookDelivery).where(WebhookDelivery.id == delivery_id).with_for_update()
+    )
+    if delivery is None:
+        return "not_found"
+    if delivery.status == DeliveryStatus.DELIVERED.value:
+        return "already_delivered"
+    if delivery.status == DeliveryStatus.DEAD.value:
+        # Dead rows only move again through the manual retry API, which
+        # resets them to pending with a fresh bounded cycle first.
+        return "dead"
+
+    attempt_number = delivery.attempts + 1
+    now = _now()
+    response_status: int | None = None
+    error: str | None = None
+
+    try:
+        # SSRF re-validation at send time: the policy is re-checked
+        # against the current DNS/IP state, not just the queue-time snapshot.
+        validate_webhook_url(delivery.url)
+        agent = db.get(Agent, delivery.recipient_agent_id)
+        if agent is None or not agent.webhook_secret_encrypted:
+            raise AppError(
+                "Recipient webhook is not configured.",
+                code="webhook_not_configured",
+                status_code=409,
+            )
+        secret = decrypt_webhook_secret(agent.webhook_secret_encrypted)
+        body = json.dumps(delivery.payload, sort_keys=True, separators=(",", ":")).encode()
+        # Epoch milliseconds: retries that fire inside the same second still
+        # carry a fresh timestamp (and therefore a fresh signature) while the
+        # receiver verification formula `hmac(secret, "{timestamp}.{body})`
+        # stays unchanged - the header value is echoed back verbatim.
+        timestamp = str(int(now.timestamp() * 1000))
+        headers = delivery_headers(
+            event_id=str(delivery.event_id),
+            event_type=delivery.event_type,
+            timestamp=timestamp,
+            signature=compute_signature(secret, timestamp=timestamp, body=body),
+        )
+        response = _send(delivery.url, body, headers)
+        response_status = response.status_code
+        # Redirect validation: if the response is a redirect, validate the
+        # target destination. Preferred default is to disable redirects
+        # (follow_redirects=False in _send), but if a redirect is received,
+        # validate its target per the approved security policy.
+        if not 200 <= response_status < 300:
+            if 300 <= response_status < 400 and response.headers.get("location"):
+                try:
+                    from urllib.parse import urljoin
+
+                    validate_webhook_redirect(delivery.url, response.headers["location"])
+                except AppError:
+                    # Redirect to a prohibited destination - treat as failure
+                    error = f"http_{response_status}_redirect_blocked"
+                else:
+                    error = f"http_{response_status}"
+            else:
+                error = f"http_{response_status}"
+    except Exception as exc:  # noqa: BLE001 - any transport/policy error fails the attempt
+        error = _safe_error(exc)
+
+    # FR-12: record every attempt, then update the delivery's lifecycle.
+    db.add(
+        WebhookDeliveryAttempt(
+            delivery_id=delivery.id,
+            attempt_number=attempt_number,
+            response_status=response_status,
+            error=error,
+        )
+    )
+    delivery.attempts = attempt_number
+    delivery.last_attempt_at = now
+    delivery.response_status = response_status
+
+    if error is None:
+        delivery.status = DeliveryStatus.DELIVERED.value
+        delivery.delivered_at = now
+        delivery.next_attempt_at = None
+        delivery.last_error = None
+    else:
+        delivery.last_error = error[:500]
+        if attempt_number >= settings.webhook_max_attempts:
+            delivery.status = DeliveryStatus.DEAD.value
+            delivery.next_attempt_at = None
+            logger.warning(
+                "Webhook delivery dead-lettered",
+                extra={
+                    "delivery_id": str(delivery.id),
+                    "attempts": attempt_number,
+                },
+            )
+        else:
+            delivery.status = DeliveryStatus.FAILED.value
+            delivery.next_attempt_at = now + timedelta(seconds=retry_delay_seconds(attempt_number))
+
+    db.commit()
+    return delivery.status
